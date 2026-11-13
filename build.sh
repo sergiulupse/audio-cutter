@@ -119,8 +119,11 @@ codesign --force --sign - --timestamp=none "$OUT" >/dev/null 2>&1 || \
   echo "  (codesign skipped)"
 
 # Nudge Finder and the Dock to notice a changed icon, which they cache hard.
+# Re-register the app with Launch Services instead of restarting the Dock: a Dock restart
+# hands every minimised window on the Mac back to its app, so windows popped up after each build.
+# A changed icon may now need the app relaunched before the Dock shows it.
 touch "$OUT"
-/usr/bin/killall -q Dock 2>/dev/null || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$OUT" 2>/dev/null || true
 
 echo "= Built ${OUT}"
 
