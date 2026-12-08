@@ -48,6 +48,12 @@ final class PlaybackEngine: ObservableObject {
     /// shuttle wheel on a tape machine or an NLE does.
     @Published private(set) var rate: Float = 1.0
 
+    /// When false (the default), moving the playhead by hand drops the speed
+    /// back to 1x. Shuttling at 2x with L and then clicking somewhere new
+    /// usually means "now listen properly here", not "keep racing". Turn it
+    /// on to have the speed stick until you change it yourself.
+    var keepSpeed = false
+
     /// True while shuttling backwards, so the UI can light the right button.
     @Published private(set) var playingBackwards = false
 
@@ -220,6 +226,24 @@ final class PlaybackEngine: ObservableObject {
     private static func nextRung(after current: Float) -> Float {
         for rung in shuttleLadder where rung > current + 0.01 { return rung }
         return shuttleLadder.last ?? 1
+    }
+
+    /// The playhead was moved by hand: a click, an arrow key, a jump to In.
+    /// Resets the speed unless `keepSpeed` is on.
+    func playheadMoved() {
+        if !keepSpeed, rate != 1 { setRate(1) }
+    }
+
+    /// Put the playhead at `frame`. While playing, playback carries on from
+    /// there in the same direction instead of stopping, so you can click
+    /// ahead without pausing first.
+    func seek(to frame: Int, range: Range<Int>) {
+        playheadMoved()
+        if isPlaying {
+            play(range: range, from: frame, backwards: playingBackwards)
+        } else {
+            playhead = frame
+        }
     }
 
     func pause() {

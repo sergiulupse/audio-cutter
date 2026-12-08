@@ -45,6 +45,19 @@ struct EditorView: View {
     @State private var loop = false
     @State private var exportFormat: ExportFormat = .wav
 
+    /// Keep a 2x or 4x speed after clicking somewhere new. Off by default:
+    /// moving the playhead by hand returns to normal speed. Remembered
+    /// between launches.
+    @AppStorage("keepSpeed") private var keepSpeed = false
+
+    /// The whole clip's loudness in LUFS, measured in the background after
+    /// every change. nil while measuring, or for silence.
+    @State private var clipLoudness: Double?
+    @State private var showLoudness = false
+    @State private var showSpans = true
+    /// True between a middle-button press on the waveform and its release.
+    @State private var middlePanning = false
+
     @State private var busy: String?
     @State private var error: String?
     @State private var toast: String?
@@ -57,21 +70,37 @@ struct EditorView: View {
             // A video file gets its picture above the waveform, with a
             // divider you can drag to share the height between them. An
             // audio file gets the waveform alone, exactly as before.
-            Group {
-                if let player = video.player {
-                    VSplitView {
-                        VideoSurface(player: player)
-                            .frame(minHeight: 120, idealHeight: 320)
+            HStack(spacing: 0) {
+                Group {
+                    if let player = video.player {
+                        VSplitView {
+                            VideoSurface(player: player)
+                                .frame(minHeight: 120, idealHeight: 320)
+                            waveSection
+                                .frame(minHeight: 200)
+                        }
+                    } else {
                         waveSection
-                            .frame(minHeight: 200)
                     }
-                } else {
-                    waveSection
                 }
-            }
-            .dropDestination(for: URL.self) { urls, _ in
-                if let first = urls.first { load(url: first) }
-                return true
+                .dropDestination(for: URL.self) { urls, _ in
+                    if let first = urls.first { load(url: first) }
+                    return true
+                }
+
+                // The saved spans, down the right-hand side. Appears with
+                // the first span, and can be hidden from the Regions menu.
+                if showSpans, !clip.spans.isEmpty {
+                    Divider().overlay(Theme.laneDivider)
+                    SpansPanel(
+                        spans: $clip.spans,
+                        sampleRate: clip.sampleRate,
+                        onRecall: recall,
+                        onExport: { exportSpan($0) },
+                        onExportAll: exportAllSpans
+                    )
+                    .frame(width: 230)
+                }
             }
 
             Divider().overlay(Theme.laneDivider)
@@ -110,7 +139,31 @@ struct EditorView: View {
         .onChange(of: engine.isPlaying) { _, _ in followVideo() }
         .onChange(of: engine.rate) { _, _ in followVideo() }
         .onChange(of: engine.playingBackwards) { _, _ in followVideo() }
-        .onChange(of: clip.revision) { _, _ in followVideo() }
+        .onChange(of: clip.revision) { _, _ in
+            followVideo()
+            measureLoudness()
+        }
+        .onChange(of: keepSpeed) { _, value in engine.keepSpeed = value }
+        // The video panel arrives a moment after the audio, and while the
+        // split view settles the waveform is briefly squeezed to a sliver,
+        // which the resize logic reads as "zoom in". Fit again once the
+        // layout has settled, so a new video opens showing the whole clip.
+        .onChange(of: video.player != nil) { _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { fitAll() }
+        }
+        .sheet(isPresented: $showLoudness) {
+            LoudnessPanel(
+                clip: clip,
+                range: loudnessRange,
+                clipLoudness: clipLoudness,
+                onApply: { gain in
+                    guard let range = loudnessRange else { return }
+                    clip.applyGain(range, dB: gain)
+                    afterEdit(keepSelection: true)
+                    show(String(format: "Gain %+.1f dB", gain))
+                }
+            )
+        }
         // Files opened from Finder, the Dock, or the `open` command.
         .onReceive(NotificationCenter.default.publisher(for: .audioCutterOpenURL)) { note in
             if let url = note.userInfo?["url"] as? URL { load(url: url) }
@@ -119,7 +172,10 @@ struct EditorView: View {
             // Bare keys and the scroll wheel, which SwiftUI cannot give us.
             input.onKeyDown = handleKey
             input.onScroll = handleScroll
+            input.onRightMouseDown = handleRightMouseDown
+            input.onOtherMouse = handleOtherMouse
             input.start()
+            engine.keepSpeed = keepSpeed
 
             // A file that arrived while the window was still being created.
             if let pending = AppDelegate.pending {
@@ -141,7 +197,9 @@ struct EditorView: View {
                 marked: marked,
                 snapToZero: snapToZero,
                 inPoint: $inPoint,
-                outPoint: $outPoint
+                outPoint: $outPoint,
+                savedSpans: clip.spans.map(\.range),
+                onOptionClick: { setIn(at: $0) }
             )
             .background(
                 GeometryReader { geo in
@@ -190,6 +248,7 @@ struct EditorView: View {
             HStack(spacing: 4) {
                 iconButton("backward.end.fill", help: "Back to start (Return)") {
                     engine.stop()
+                    engine.playheadMoved()
                     engine.playhead = selection?.lowerBound ?? 0
                 }
                 iconButton(
@@ -226,6 +285,8 @@ struct EditorView: View {
                     ForEach(PlaybackEngine.rateLadder, id: \.self) { rate in
                         Button(rateLabel(rate)) { engine.setRate(rate) }
                     }
+                    Divider()
+                    Toggle("Keep speed when moving the playhead", isOn: $keepSpeed)
                 } label: {
                     Text(rateLabel(engine.rate))
                         .monospacedDigit()
@@ -278,6 +339,11 @@ struct EditorView: View {
                 Button("Clear In and Out  (⌥X)") { clearInOut() }
                     .disabled(inPoint == nil && outPoint == nil)
                 Divider()
+                Button("Save span  (M)") { saveSpan() }
+                    .disabled(inOutRange == nil && selection == nil)
+                Toggle("Show spans list", isOn: $showSpans)
+                    .disabled(clip.spans.isEmpty)
+                Divider()
                 Button("Mark this selection") { markSelection() }
                     .disabled(selection == nil)
                 Divider()
@@ -293,7 +359,7 @@ struct EditorView: View {
                 Button("Clear marks") { marked = [] }
                     .disabled(marked.isEmpty)
             } label: {
-                Text(marked.isEmpty ? "Regions" : "Regions (\(marked.count))")
+                Text(clip.spans.isEmpty ? "Regions" : "Regions (\(clip.spans.count))")
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
@@ -302,7 +368,9 @@ struct EditorView: View {
             divider
 
             Menu {
-                Button("Normalize") { clip.normalize(); afterEdit(keepSelection: true) }
+                Button("Normalize peak") { clip.normalize(); afterEdit(keepSelection: true) }
+                Button("Match loudness…") { showLoudness = true }
+                    .disabled(loudnessRange == nil)
                 Button("Fade in over selection") { applyFade(fadingIn: true) }
                     .disabled(selection == nil)
                 Button("Fade out over selection") { applyFade(fadingIn: false) }
@@ -446,6 +514,9 @@ struct EditorView: View {
                     .foregroundColor(Theme.textDim)
                 Text("length \(formatTime(clip.duration))")
                     .foregroundColor(Theme.textDim)
+                Text(clipLoudness.map { String(format: "%.1f LUFS", $0) } ?? "– LUFS")
+                    .foregroundColor(Theme.textDim)
+                    .help("The whole clip's average loudness, as Premiere, Resolve and YouTube measure it. Clean up > Match loudness brings a selection to it.")
                 if let selection {
                     Text(
                         "selection \(formatTime(Double(selection.count) / clip.sampleRate))"
@@ -585,11 +656,13 @@ struct EditorView: View {
         case KeyCode.returnKey:
             guard !clip.isEmpty else { return false }
             engine.stop()
+            engine.playheadMoved()
             engine.playhead = selection?.lowerBound ?? 0
             return true
 
         case KeyCode.escape:
             selection = nil
+            engine.playheadMoved()      // deselecting also drops back to 1x
             return true
 
         case KeyCode.leftArrow, KeyCode.rightArrow:
@@ -599,6 +672,7 @@ struct EditorView: View {
             let step = event.modifierFlags.contains(.shift) ? 1.0 : 0.1
             let frames = Int(step * clip.sampleRate)
             let direction = event.keyCode == KeyCode.leftArrow ? -1 : 1
+            engine.playheadMoved()
             engine.playhead = max(0, min(
                 engine.playhead + frames * direction,
                 max(clip.frameCount - 1, 0)
@@ -634,6 +708,10 @@ struct EditorView: View {
             guard !clip.isEmpty else { return false }
             if event.modifierFlags.contains(.shift) { goTo(outPoint) } else { setOut() }
             return true
+        case "m":
+            guard !clip.isEmpty else { return false }
+            saveSpan()
+            return true
         default:
             return false
         }
@@ -653,18 +731,18 @@ struct EditorView: View {
     /// Set In at the playhead. If that puts it at or past Out, the old Out is
     /// dropped, the way editors do: you are starting a new span, so set its
     /// end next.
-    private func setIn() {
+    private func setIn(at frame: Int? = nil) {
         guard !clip.isEmpty else { return }
-        let at = min(engine.playhead, clip.frameCount - 1)
+        let at = min(frame ?? engine.playhead, clip.frameCount - 1)
         inPoint = at
         if let out = outPoint, out <= at { outPoint = nil }
         show("In  \(formatTime(Double(at) / clip.sampleRate))")
     }
 
     /// Set Out at the playhead. The mirror image of setIn.
-    private func setOut() {
+    private func setOut(at frame: Int? = nil) {
         guard !clip.isEmpty else { return }
-        let at = min(max(engine.playhead, 1), clip.frameCount)
+        let at = min(max(frame ?? engine.playhead, 1), clip.frameCount)
         outPoint = at
         if let start = inPoint, start >= at { inPoint = nil }
         show("Out  \(formatTime(Double(at) / clip.sampleRate))")
@@ -673,6 +751,7 @@ struct EditorView: View {
     private func goTo(_ point: Int?) {
         guard let point, !clip.isEmpty else { return }
         engine.stop()
+        engine.playheadMoved()
         engine.playhead = min(point, clip.frameCount - 1)
     }
 
@@ -681,6 +760,123 @@ struct EditorView: View {
         inPoint = nil
         outPoint = nil
         show("In and Out cleared")
+    }
+
+    // MARK: - Mouse buttons SwiftUI cannot see
+
+    /// Where an AppKit mouse event landed inside the waveform, in the
+    /// waveform's own coordinates, or nil when it landed somewhere else.
+    ///
+    /// AppKit counts y from the bottom of the window, SwiftUI from the top,
+    /// so the point goes through the window's content view to be turned the
+    /// right way up before it is compared with the waveform's frame.
+    private func waveLocation(_ event: NSEvent) -> CGPoint? {
+        guard let view = event.window?.contentView else { return nil }
+        let p = view.convert(event.locationInWindow, from: nil)
+        let y = view.isFlipped ? p.y : view.bounds.height - p.y
+        let local = CGPoint(x: p.x - waveFrame.minX, y: y - waveFrame.minY)
+        guard local.x >= 0, local.x <= waveFrame.width,
+              local.y >= 0, local.y <= waveFrame.height else { return nil }
+        return local
+    }
+
+    /// Option + right click on the waveform sets Out there. A plain right
+    /// click is left alone.
+    private func handleRightMouseDown(_ event: NSEvent) -> Bool {
+        guard !clip.isEmpty,
+              event.modifierFlags.contains(.option),
+              let point = waveLocation(event) else { return false }
+        let frame = max(0, min(transform.frame(forX: point.x), clip.frameCount))
+        setOut(at: frame)
+        return true
+    }
+
+    /// Middle-button drag pans along the clip, like grabbing the tape and
+    /// sliding it. Starts only on the waveform, but keeps going wherever the
+    /// mouse wanders until the button comes up.
+    private func handleOtherMouse(_ event: NSEvent) -> Bool {
+        guard !clip.isEmpty, event.buttonNumber == 2 else { return false }
+        switch event.type {
+        case .otherMouseDown:
+            middlePanning = waveLocation(event) != nil
+            return middlePanning
+        case .otherMouseDragged:
+            guard middlePanning else { return false }
+            // Dragging right pulls earlier audio into view, as with a hand.
+            transform.startFrame -= Int(Double(event.deltaX) * transform.framesPerPoint)
+            clampTransform()
+            return true
+        case .otherMouseUp:
+            defer { middlePanning = false }
+            return middlePanning
+        default:
+            return false
+        }
+    }
+
+    // MARK: - Saved spans
+
+    /// Save the In to Out span, or the selection if there is no In or Out.
+    private func saveSpan() {
+        guard let range = inOutRange ?? selection else {
+            show("Set In and Out, or select something, first")
+            return
+        }
+        let name = "Span \(clip.spans.count + 1)"
+        clip.spans.append(SavedSpan(name: name, range: range))
+        clip.spans.sort { $0.range.lowerBound < $1.range.lowerBound }
+        showSpans = true
+        show("Saved \(name)")
+    }
+
+    /// Bring a saved span back as In and Out, put the playhead on its In,
+    /// and make sure it is on screen without changing the zoom unless it
+    /// does not fit.
+    private func recall(_ span: SavedSpan) {
+        let r = span.range
+        inPoint = r.lowerBound
+        outPoint = r.upperBound
+        selection = nil
+        engine.stop()
+        engine.playheadMoved()
+        engine.playhead = r.lowerBound
+
+        let visible = Int(Double(viewWidth) * transform.framesPerPoint)
+        if r.count > visible {
+            let pad = r.count / 12
+            transform = WaveTransform(
+                framesPerPoint: max(Double(r.count + 2 * pad) / Double(max(viewWidth, 1)), 0.02),
+                startFrame: max(0, r.lowerBound - pad)
+            )
+        } else if r.lowerBound < transform.startFrame
+                    || r.upperBound > transform.startFrame + visible {
+            // Centre it at the current zoom.
+            transform.startFrame = r.lowerBound + r.count / 2 - visible / 2
+        }
+        clampTransform()
+    }
+
+    // MARK: - Loudness
+
+    /// What Match loudness acts on: the selection, else In to Out.
+    private var loudnessRange: Range<Int>? {
+        snappedSelection() ?? inOutRange
+    }
+
+    /// Re-measure the whole clip in the background. A newer measurement that
+    /// finishes first wins; a stale one is thrown away.
+    private func measureLoudness() {
+        guard !clip.isEmpty else { clipLoudness = nil; return }
+        let revision = clip.revision
+        let channels = clip.channels
+        let rate = clip.sampleRate
+        let whole = 0..<clip.frameCount
+        Task {
+            let value = await Task.detached(priority: .utility) {
+                Loudness.integrated(channels: channels, range: whole, sampleRate: rate)
+            }.value
+            if clip.revision == revision { clipLoudness = value }
+        }
     }
 
     /// Tell the picture where the sound is. See VideoFollower.swift.
@@ -778,6 +974,7 @@ struct EditorView: View {
                 outPoint = nil
                 // Looks for a picture; audio files leave the panel hidden.
                 video.load(url: url)
+                measureLoudness()
                 fitAll()
                 busy = nil
             } catch {
@@ -842,7 +1039,9 @@ struct EditorView: View {
         outPoint = nil
         engine.playhead = min(range.lowerBound, max(clip.frameCount - 1, 0))
         engine.prepare(for: clip)
-        fitAll()
+        // Stay where you were, at the same zoom. Jumping out to the whole
+        // clip after every delete loses your place.
+        clampTransform()
         show("Removed \(formatTime(removed))")
     }
 
@@ -867,7 +1066,7 @@ struct EditorView: View {
         selection = nil
         engine.playhead = 0
         engine.prepare(for: clip)
-        fitAll()
+        clampTransform()
         show("Removed \(count) regions")
     }
 
@@ -948,7 +1147,12 @@ struct EditorView: View {
             range = 0..<clip.frameCount
             suffix = ""
         }
+        export(range, suffix: suffix)
+    }
 
+    /// Ask where to save, then write `range`. Shared by the Export button and
+    /// the export button on each saved span.
+    private func export(_ range: Range<Int>, suffix: String) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = Exporter.suggestedName(
             from: clip.sourceURL,
@@ -961,36 +1165,13 @@ struct EditorView: View {
         panel.prompt = "Export"
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let data = clip.slice(range)
-        let rate = clip.sampleRate
-        let format = exportFormat
+        let job = writeJob(range, to: url)
         let lossless = losslessPossible
-        let source = clip.sourceURL
-        let startSeconds = Double(range.lowerBound) / rate
-        let durationSeconds = Double(range.count) / rate
         busy = "Writing \(url.lastPathComponent)…"
 
         Task {
             do {
-                try await Task.detached(priority: .userInitiated) {
-                    if lossless, let source {
-                        // Copy the encoded frames straight across: no decode,
-                        // no re-encode, no quality lost.
-                        try Exporter.losslessCut(
-                            source: source,
-                            startSeconds: startSeconds,
-                            durationSeconds: durationSeconds,
-                            to: url
-                        )
-                    } else {
-                        try Exporter.write(
-                            channels: data,
-                            sampleRate: rate,
-                            to: url,
-                            format: format
-                        )
-                    }
-                }.value
+                try await Task.detached(priority: .userInitiated) { try job() }.value
                 busy = nil
                 show(lossless
                      ? "Exported losslessly, no re-encode"
@@ -1000,6 +1181,92 @@ struct EditorView: View {
                 self.error = error.localizedDescription
             }
         }
+    }
+
+    /// Everything needed to write `range` to `url`, packed into a closure
+    /// that can run on a background thread: either a lossless copy straight
+    /// out of the source file, or the samples encoded in the chosen format.
+    private func writeJob(_ range: Range<Int>, to url: URL) -> @Sendable () throws -> Void {
+        let data = clip.slice(range)
+        let rate = clip.sampleRate
+        let format = exportFormat
+        let lossless = losslessPossible
+        let source = clip.sourceURL
+        let startSeconds = Double(range.lowerBound) / rate
+        let durationSeconds = Double(range.count) / rate
+        return {
+            if lossless, let source {
+                // Copy the encoded frames straight across: no decode, no
+                // re-encode, no quality lost.
+                try Exporter.losslessCut(
+                    source: source,
+                    startSeconds: startSeconds,
+                    durationSeconds: durationSeconds,
+                    to: url
+                )
+            } else {
+                try Exporter.write(channels: data, sampleRate: rate, to: url, format: format)
+            }
+        }
+    }
+
+    private func exportSpan(_ span: SavedSpan) {
+        guard checkEncoder() else { return }
+        export(clip.snapped(span.range, enabled: snapToZero), suffix: safeName(span.name))
+    }
+
+    /// Every saved span into one folder, one file each, named after the span.
+    private func exportAllSpans() {
+        guard !clip.spans.isEmpty, checkEncoder() else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Export Here"
+        if let dir = clip.sourceURL?.deletingLastPathComponent() {
+            panel.directoryURL = dir
+        }
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+
+        let jobs = clip.spans.map { span in
+            writeJob(
+                clip.snapped(span.range, enabled: snapToZero),
+                to: folder.appendingPathComponent(Exporter.suggestedName(
+                    from: clip.sourceURL, suffix: safeName(span.name), format: exportFormat
+                ))
+            )
+        }
+        busy = "Writing \(jobs.count) files…"
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    for job in jobs { try job() }
+                }.value
+                busy = nil
+                show("Exported \(jobs.count) spans")
+            } catch {
+                busy = nil
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    /// False (with a message) when MP3 is chosen and nothing can encode it.
+    private func checkEncoder() -> Bool {
+        if exportFormat == .mp3, !Exporter.mp3Available {
+            error = "MP3 export needs ffmpeg or lame installed.\nTry: brew install ffmpeg"
+            return false
+        }
+        return true
+    }
+
+    /// A span name made safe for a file name: Finder forbids : and / .
+    private func safeName(_ name: String) -> String {
+        let cleaned = name
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Span" : cleaned
     }
 
     private func exportEachMarked() {
