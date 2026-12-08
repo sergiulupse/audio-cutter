@@ -1,6 +1,6 @@
 # Audio Cutter
 
-Open an audio file, select the part you want, export it.
+Open an audio or video file, select the part you want, export the audio.
 
 A free, open-source audio editor for macOS. Built with Claude Code.
 
@@ -49,17 +49,22 @@ Needed for MP3 export and lossless MP3 cutting. Everything else works without it
 
 ## Features
 
-- Opens MP3, WAV, FLAC, AIFF, M4A/AAC, CAF
+- Opens MP3, WAV, FLAC, AIFF, M4A/AAC, CAF, and the audio of MOV, MP4, M4V
+- Video plays above the waveform, in sync with the audio, including after cuts
+- In and Out points (I, O, or Option-click / Option-right-click) export only the audio between them
+- Saved spans (M): a named list of In/Out ranges to return to and export one by one or all at once
 - Drag to select, with audio scrubbing while you drag. Double-click selects all
 - **Keep** (⌘K) removes everything outside the selection. **Delete** removes the selection
 - Mark multiple regions (⌘M), then delete them all or export each as a separate file
 - Export WAV, AIFF (24-bit), FLAC, M4A, MP3
 - Lossless cutting for MP3/M4A when the audio is unedited. Cuts land on the nearest frame (about 26 ms)
 - Normalize, fade in/out, silence, reverse, trim silence from both ends
+- Loudness in LUFS for the whole clip; Match loudness raises a selection to it, stopping before the peaks clip
 - Playback from 0.25x to 4x (pitch changes with speed)
 - Cuts snap to zero crossings (max 8 ms) with a 4 ms fade, to prevent clicks
 - Stereo shown as separate L and R lanes
-- Scroll wheel zooms at the pointer; the view follows the playhead
+- Scroll wheel zooms at the pointer, middle-mouse drag pans; the view follows the playhead
+- Clicking while playing jumps playback there. Moving the playhead resets speed to 1x (optional)
 
 ## Keyboard
 
@@ -67,6 +72,11 @@ Needed for MP3 export and lossless MP3 cutting. Everything else works without it
 |---|---|
 | Space | play / pause |
 | J / K / L | play backwards / pause / play forwards (press J or L again for 2x, 4x) |
+| I / O | set In / Out at the playhead |
+| Shift I / Shift O | go to In / Out |
+| ⌥X | clear In and Out |
+| M | save In→Out as a span |
+| Shift-click | select from the playhead to the click |
 | Delete | delete selection |
 | ← → | move playhead 0.1 s (1 s with Shift) |
 | Return | back to start |
