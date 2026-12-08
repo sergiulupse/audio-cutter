@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-14
+    runs-on: macos-15   # macos-14 was retired by GitHub on 2026-11-02
     steps:
       - uses: actions/checkout@v4
 
