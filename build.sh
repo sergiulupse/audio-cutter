@@ -107,6 +107,18 @@ cat > "${OUT}/Contents/Info.plist" <<PLIST
                 <string>org.xiph.flac</string>
             </array>
         </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Video File</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>CFBundleTypeIconFile</key><string>AppIcon</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.apple.quicktime-movie</string>
+                <string>public.mpeg-4</string>
+                <string>com.apple.m4v-video</string>
+            </array>
+        </dict>
     </array>
 </dict>
 </plist>

@@ -321,9 +321,13 @@ struct Exporter {
             "-t", String(format: "%.6f", durationSeconds),
             "-i", source.path,
             "-c", "copy",
-            // Drop any video stream (cover art) so the result is pure audio.
+            // Drop any video stream (cover art, or the picture of a movie)
+            // so the result is pure audio.
             "-vn",
-            "-map", "0:a",
+            // The first audio track only. A camera file can carry several
+            // (a second mic, a guide track), and the app only ever decoded
+            // and showed the first, so that is the one that should come out.
+            "-map", "0:a:0",
             url.path
         ]
         let errPipe = Pipe()
@@ -348,18 +352,30 @@ struct Exporter {
     /// Four things have to line up: nothing has been edited, the source is a
     /// compressed format where re-encoding would actually cost quality, the
     /// export format matches the source, and ffmpeg is installed.
+    ///
+    /// `codec` is the audio codec actually inside the file, when known. It
+    /// matters for video: an .mp4 or .mov says nothing about its sound, and a
+    /// camera MOV often holds uncompressed PCM, which cannot be copied into an
+    /// .m4a. For those the normal export runs instead, which is lossless
+    /// anyway when the format is WAV, AIFF or FLAC.
     static func canCutLosslessly(
         source: URL?,
         isPristine: Bool,
-        format: ExportFormat
+        format: ExportFormat,
+        codec: AudioFormatID? = nil
     ) -> Bool {
         guard isPristine, let source, locate("ffmpeg") != nil else { return false }
         let sourceExt = source.pathExtension.lowercased()
         guard !format.isLossless else { return false }
         switch format {
-        case .mp3: return sourceExt == "mp3"
-        case .m4a: return ["m4a", "aac", "mp4"].contains(sourceExt)
-        default: return false
+        case .mp3:
+            return sourceExt == "mp3"
+                && (codec == nil || codec == kAudioFormatMPEGLayer3)
+        case .m4a:
+            return ["m4a", "aac", "mp4", "m4v", "mov"].contains(sourceExt)
+                && (codec == nil || codec == kAudioFormatMPEG4AAC)
+        default:
+            return false
         }
     }
 
@@ -367,6 +383,19 @@ struct Exporter {
 
     /// "song.mp3" plus " Cut" becomes "song Cut.wav", avoiding a clash with
     /// whatever is already sitting in the folder.
+    /// "Interview.mov" exported from 1:12.5 to 1:45.0 becomes
+    /// "Interview 01m12.5s-01m45.0s.m4a". The times are in the name so that
+    /// moving In and Out and exporting again never offers to overwrite the
+    /// last piece. Colons are not allowed in Finder names, hence m and s.
+    static func rangeSuffix(startSeconds: Double, endSeconds: Double) -> String {
+        func stamp(_ t: Double) -> String {
+            let tenths = Int((max(t, 0) * 10).rounded())
+            return String(format: "%02dm%02d.%ds",
+                          tenths / 600, (tenths / 10) % 60, tenths % 10)
+        }
+        return "\(stamp(startSeconds))-\(stamp(endSeconds))"
+    }
+
     static func suggestedName(
         from source: URL?,
         suffix: String,

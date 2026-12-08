@@ -223,6 +223,81 @@ MainActor.assumeIsolated { try! run() }
         skip("lossless cutting", "needs ffmpeg")
     }
 
+    // MARK: Source map (what keeps a video in step after cuts)
+
+    do {
+        let mapped = AudioClip()
+        mapped.adopt(try AudioClip.decode(url: dir.appendingPathComponent("test.wav")))
+        let n = mapped.frameCount
+        check("a fresh clip maps one to one",
+              mapped.sourceMap == [0..<n]
+                && mapped.sourceFrame(forTimelineFrame: 1234) == 1234)
+
+        // Delete 0.5 s to 1.0 s: what now sits at 0.5 s came from 1.0 s.
+        let half = n / 4
+        mapped.delete(half..<(2 * half))
+        check("after a delete, the map skips the removed stretch",
+              mapped.sourceMap == [0..<half, (2 * half)..<n]
+                && mapped.sourceFrame(forTimelineFrame: half) == 2 * half
+                && mapped.sourceFrame(forTimelineFrame: half - 1) == half - 1,
+              "\(mapped.sourceMap)")
+
+        // Keep a span that straddles the splice.
+        mapped.keep((half - 100)..<(half + 100))
+        check("keep across a splice keeps both sides",
+              mapped.sourceMap == [(half - 100)..<half, (2 * half)..<(2 * half + 100)],
+              "\(mapped.sourceMap)")
+
+        mapped.undo()
+        check("undo restores the map with the audio",
+              mapped.sourceMap == [0..<half, (2 * half)..<n])
+
+        mapped.normalize()
+        check("gain changes leave the map alone",
+              mapped.sourceMap == [0..<half, (2 * half)..<n])
+
+        check("positions past the end hold the last source sample",
+              mapped.sourceFrame(forTimelineFrame: n * 2) == n - 1)
+    }
+
+    check("export names carry the In and Out times",
+          Exporter.rangeSuffix(startSeconds: 72.5, endSeconds: 105) == "01m12.5s-01m45.0s",
+          Exporter.rangeSuffix(startSeconds: 72.5, endSeconds: 105))
+
+    // MARK: Video files
+
+    if let mp4 = fixture("video_aac.mp4"), let mov = fixture("video_pcm.mov") {
+        let fromMP4 = try AudioClip.decode(url: mp4)
+        let fromMOV = try AudioClip.decode(url: mov)
+        check("the sound is read out of an MP4",
+              abs(Double(fromMP4.channels[0].count) / fromMP4.sampleRate - 2) < 0.1
+                && fromMP4.sourceCodec == kAudioFormatMPEG4AAC)
+        check("the sound is read out of a MOV",
+              abs(Double(fromMOV.channels[0].count) / fromMOV.sampleRate - 2) < 0.1
+                && fromMOV.sourceCodec == kAudioFormatLinearPCM)
+
+        check("lossless M4A offered for AAC inside an MP4",
+              Exporter.canCutLosslessly(source: mp4, isPristine: true,
+                                        format: .m4a, codec: fromMP4.sourceCodec))
+        check("lossless M4A refused for PCM inside a MOV",
+              !Exporter.canCutLosslessly(source: mov, isPristine: true,
+                                         format: .m4a, codec: fromMOV.sourceCodec))
+
+        let cut = out.appendingPathComponent("from-video.m4a")
+        try Exporter.losslessCut(source: mp4, startSeconds: 0.5,
+                                 durationSeconds: 1.0, to: cut)
+        let back = try AudioClip.decode(url: cut)
+        let seconds = Double(back.channels[0].count) / back.sampleRate
+        // The synchronous track query is deprecated but fine in a test, and
+        // keeps this whole suite free of async plumbing.
+        let hasPicture = !AVURLAsset(url: cut).tracks(withMediaType: .video).isEmpty
+        check("lossless cut from a video is audio only, about the right length",
+              !hasPicture && abs(seconds - 1.0) < 0.1,
+              String(format: "%.3fs", seconds))
+    } else {
+        skip("video files", "needs ffmpeg")
+    }
+
     // MARK: Exporting
 
     let payload = clip.slice(0..<min(clip.frameCount, Int(rate)))

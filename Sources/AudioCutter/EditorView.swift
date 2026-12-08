@@ -16,12 +16,21 @@ struct EditorView: View {
     /// Raw keyboard and scroll-wheel events. See InputMonitors.swift for why
     /// these cannot be done with SwiftUI alone.
     @StateObject private var input = InputMonitors()
+    /// The picture, for video files. Stays empty for audio files.
+    @StateObject private var video = VideoFollower()
 
     /// The live selection, in samples. `nil` means nothing is selected, which
     /// is what makes every action fall back to "the whole clip".
     @State private var selection: Range<Int>?
     /// Extra regions the user has marked with ⌘M.
     @State private var marked: [Range<Int>] = []
+
+    /// The In and Out points, in samples. Unlike the selection these are not
+    /// cleared by a click, and unlike the Keep and Delete buttons they never
+    /// change the audio. They are two flags you leave standing, move around,
+    /// and export between, as often as you like.
+    @State private var inPoint: Int?
+    @State private var outPoint: Int?
 
     @State private var transform = WaveTransform()
     @State private var viewWidth: CGFloat = 800
@@ -45,13 +54,94 @@ struct EditorView: View {
             toolbar
             Divider().overlay(Theme.laneDivider)
 
+            // A video file gets its picture above the waveform, with a
+            // divider you can drag to share the height between them. An
+            // audio file gets the waveform alone, exactly as before.
+            Group {
+                if let player = video.player {
+                    VSplitView {
+                        VideoSurface(player: player)
+                            .frame(minHeight: 120, idealHeight: 320)
+                        waveSection
+                            .frame(minHeight: 200)
+                    }
+                } else {
+                    waveSection
+                }
+            }
+            .dropDestination(for: URL.self) { urls, _ in
+                if let first = urls.first { load(url: first) }
+                return true
+            }
+
+            Divider().overlay(Theme.laneDivider)
+            statusBar
+        }
+        .background(Theme.background)
+        // Wide enough that the toolbar never has to truncate a label. Measured
+        // against the real control widths rather than guessed. Taller when a
+        // video is open, so the picture is not squeezed to a strip.
+        .frame(minWidth: 1040, minHeight: video.player == nil ? 420 : 560)
+        .overlay(alignment: .top) { toastView }
+        .overlay { busyView }
+        .alert(
+            "Audio Cutter",
+            isPresented: Binding(
+                get: { error != nil },
+                set: { if !$0 { error = nil } }
+            )
+        ) {
+            Button("OK") { error = nil }
+        } message: {
+            Text(error ?? "")
+        }
+        // Invisible buttons purely to own keyboard shortcuts.
+        .background(shortcuts)
+        .onChange(of: loop) { _, value in engine.loop = value }
+        // Keep the playhead on screen while it moves. Without this, playing a
+        // zoomed-in clip walks the cursor off the right edge and it never comes
+        // back, which reads as "the cursor disappeared".
+        .onChange(of: engine.playhead) { _, _ in
+            followPlayhead()
+            followVideo()
+        }
+        // The picture also has to hear about play, pause and speed changes
+        // that happen without the playhead moving.
+        .onChange(of: engine.isPlaying) { _, _ in followVideo() }
+        .onChange(of: engine.rate) { _, _ in followVideo() }
+        .onChange(of: engine.playingBackwards) { _, _ in followVideo() }
+        .onChange(of: clip.revision) { _, _ in followVideo() }
+        // Files opened from Finder, the Dock, or the `open` command.
+        .onReceive(NotificationCenter.default.publisher(for: .audioCutterOpenURL)) { note in
+            if let url = note.userInfo?["url"] as? URL { load(url: url) }
+        }
+        .onAppear {
+            // Bare keys and the scroll wheel, which SwiftUI cannot give us.
+            input.onKeyDown = handleKey
+            input.onScroll = handleScroll
+            input.start()
+
+            // A file that arrived while the window was still being created.
+            if let pending = AppDelegate.pending {
+                AppDelegate.pending = nil
+                load(url: pending)
+            }
+        }
+        .onDisappear { input.stop() }
+    }
+
+    /// The waveform and the pan slider under it: the whole editing surface.
+    private var waveSection: some View {
+        VStack(spacing: 0) {
             WaveformView(
                 clip: clip,
                 engine: engine,
                 selection: $selection,
                 transform: $transform,
                 marked: marked,
-                snapToZero: snapToZero
+                snapToZero: snapToZero,
+                inPoint: $inPoint,
+                outPoint: $outPoint
             )
             .background(
                 GeometryReader { geo in
@@ -75,59 +165,11 @@ struct EditorView: View {
                         }
                 }
             )
-            .dropDestination(for: URL.self) { urls, _ in
-                if let first = urls.first { load(url: first) }
-                return true
-            }
 
             if clip.frameCount > 0 {
                 panStrip
             }
-
-            Divider().overlay(Theme.laneDivider)
-            statusBar
         }
-        .background(Theme.background)
-        // Wide enough that the toolbar never has to truncate a label. Measured
-        // against the real control widths rather than guessed.
-        .frame(minWidth: 1040, minHeight: 420)
-        .overlay(alignment: .top) { toastView }
-        .overlay { busyView }
-        .alert(
-            "Audio Cutter",
-            isPresented: Binding(
-                get: { error != nil },
-                set: { if !$0 { error = nil } }
-            )
-        ) {
-            Button("OK") { error = nil }
-        } message: {
-            Text(error ?? "")
-        }
-        // Invisible buttons purely to own keyboard shortcuts.
-        .background(shortcuts)
-        .onChange(of: loop) { _, value in engine.loop = value }
-        // Keep the playhead on screen while it moves. Without this, playing a
-        // zoomed-in clip walks the cursor off the right edge and it never comes
-        // back, which reads as "the cursor disappeared".
-        .onChange(of: engine.playhead) { _, _ in followPlayhead() }
-        // Files opened from Finder, the Dock, or the `open` command.
-        .onReceive(NotificationCenter.default.publisher(for: .audioCutterOpenURL)) { note in
-            if let url = note.userInfo?["url"] as? URL { load(url: url) }
-        }
-        .onAppear {
-            // Bare keys and the scroll wheel, which SwiftUI cannot give us.
-            input.onKeyDown = handleKey
-            input.onScroll = handleScroll
-            input.start()
-
-            // A file that arrived while the window was still being created.
-            if let pending = AppDelegate.pending {
-                AppDelegate.pending = nil
-                load(url: pending)
-            }
-        }
-        .onDisappear { input.stop() }
     }
 
     // MARK: - Toolbar
@@ -227,6 +269,15 @@ struct EditorView: View {
             // button. It belongs with the other region actions, and the toolbar
             // has no width to spare.
             Menu {
+                Button("Set In at playhead  (I)") { setIn() }
+                Button("Set Out at playhead  (O)") { setOut() }
+                Button("Go to In  (⇧I)") { goTo(inPoint) }
+                    .disabled(inPoint == nil)
+                Button("Go to Out  (⇧O)") { goTo(outPoint) }
+                    .disabled(outPoint == nil)
+                Button("Clear In and Out  (⌥X)") { clearInOut() }
+                    .disabled(inPoint == nil && outPoint == nil)
+                Divider()
                 Button("Mark this selection") { markSelection() }
                     .disabled(selection == nil)
                 Divider()
@@ -246,6 +297,7 @@ struct EditorView: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize()
+            .disabled(clip.isEmpty)
 
             divider
 
@@ -294,14 +346,11 @@ struct EditorView: View {
             Button {
                 exportSelectionOrAll()
             } label: {
-                Label(
-                    selection == nil ? "Export" : "Export Selection",
-                    systemImage: "square.and.arrow.up"
-                )
+                Label(exportLabel, systemImage: "square.and.arrow.up")
             }
             .buttonStyle(.borderedProminent)
             .tint(Theme.accent)
-            .help("Write to disk (⌘E)")
+            .help("Write to disk (⌘E). Exports the selection if there is one, otherwise In to Out, otherwise the whole clip.")
             .disabled(clip.isEmpty)
             .fixedSize()   // never truncate the one label that must be read
         }
@@ -405,6 +454,14 @@ struct EditorView: View {
                     )
                     .foregroundColor(Theme.accent)
                 }
+                if let io = inOutRange {
+                    Text(
+                        "in→out \(formatTime(Double(io.count) / clip.sampleRate))"
+                            + "  ·  \(formatTime(Double(io.lowerBound) / clip.sampleRate))"
+                            + " → \(formatTime(Double(io.upperBound) / clip.sampleRate))"
+                    )
+                    .foregroundColor(Theme.inOutText)
+                }
             }
             Spacer()
             // Undo history is capped by memory, not just by count, so on a long
@@ -493,6 +550,9 @@ struct EditorView: View {
                 .keyboardShortcut("a", modifiers: .command)
             Button("") { fitAll() }
                 .keyboardShortcut("0", modifiers: .command)
+            // Option-X clears In and Out, as in Premiere and Final Cut.
+            Button("") { clearInOut() }
+                .keyboardShortcut("x", modifiers: .option)
         }
         .opacity(0)
         .frame(width: 0, height: 0)
@@ -563,9 +623,75 @@ struct EditorView: View {
             guard !clip.isEmpty else { return false }
             engine.shuttleForward(range: whole)
             return true
+
+        // I and O: the In and Out keys every editor shares. With shift they
+        // jump the playhead to the point instead of setting it.
+        case "i":
+            guard !clip.isEmpty else { return false }
+            if event.modifierFlags.contains(.shift) { goTo(inPoint) } else { setIn() }
+            return true
+        case "o":
+            guard !clip.isEmpty else { return false }
+            if event.modifierFlags.contains(.shift) { goTo(outPoint) } else { setOut() }
+            return true
         default:
             return false
         }
+    }
+
+    // MARK: - In and Out
+
+    /// The span between In and Out, or nil when neither is set. A lone In
+    /// runs to the end, a lone Out starts at the beginning.
+    private var inOutRange: Range<Int>? {
+        guard inPoint != nil || outPoint != nil, !clip.isEmpty else { return nil }
+        let lo = max(0, inPoint ?? 0)
+        let hi = min(outPoint ?? clip.frameCount, clip.frameCount)
+        return hi > lo ? lo..<hi : nil
+    }
+
+    /// Set In at the playhead. If that puts it at or past Out, the old Out is
+    /// dropped, the way editors do: you are starting a new span, so set its
+    /// end next.
+    private func setIn() {
+        guard !clip.isEmpty else { return }
+        let at = min(engine.playhead, clip.frameCount - 1)
+        inPoint = at
+        if let out = outPoint, out <= at { outPoint = nil }
+        show("In  \(formatTime(Double(at) / clip.sampleRate))")
+    }
+
+    /// Set Out at the playhead. The mirror image of setIn.
+    private func setOut() {
+        guard !clip.isEmpty else { return }
+        let at = min(max(engine.playhead, 1), clip.frameCount)
+        outPoint = at
+        if let start = inPoint, start >= at { inPoint = nil }
+        show("Out  \(formatTime(Double(at) / clip.sampleRate))")
+    }
+
+    private func goTo(_ point: Int?) {
+        guard let point, !clip.isEmpty else { return }
+        engine.stop()
+        engine.playhead = min(point, clip.frameCount - 1)
+    }
+
+    private func clearInOut() {
+        guard inPoint != nil || outPoint != nil else { return }
+        inPoint = nil
+        outPoint = nil
+        show("In and Out cleared")
+    }
+
+    /// Tell the picture where the sound is. See VideoFollower.swift.
+    private func followVideo() {
+        video.follow(
+            playhead: engine.playhead,
+            clip: clip,
+            isPlaying: engine.isPlaying,
+            backwards: engine.playingBackwards,
+            rate: engine.rate
+        )
     }
 
     // MARK: - Scroll wheel
@@ -623,7 +749,12 @@ struct EditorView: View {
 
     private func openFile() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.audio, .mp3, .wav, .aiff, .mpeg4Audio]
+        // Video too: the sound is read out of it, and the picture is shown
+        // above the waveform. MOV, MP4 and M4V are what macOS plays natively.
+        panel.allowedContentTypes = [
+            .audio, .mp3, .wav, .aiff, .mpeg4Audio,
+            .quickTimeMovie, .mpeg4Movie, .appleProtectedMPEG4Video, .movie
+        ]
         panel.allowsMultipleSelection = false
         panel.prompt = "Open"
         if panel.runModal() == .OK, let url = panel.url {
@@ -643,6 +774,10 @@ struct EditorView: View {
                 engine.playhead = 0
                 selection = nil
                 marked = []
+                inPoint = nil
+                outPoint = nil
+                // Looks for a picture; audio files leave the panel hidden.
+                video.load(url: url)
                 fitAll()
                 busy = nil
             } catch {
@@ -684,6 +819,10 @@ struct EditorView: View {
         clip.keep(range)
         selection = nil
         marked = []
+        // The timeline just changed length, so the old In and Out no longer
+        // point at the same moments. Dropping them beats leaving them wrong.
+        inPoint = nil
+        outPoint = nil
         engine.playhead = 0
         engine.prepare(for: clip)
         fitAll()
@@ -697,6 +836,10 @@ struct EditorView: View {
         clip.delete(range)
         selection = nil
         marked = []
+        // The timeline just changed length, so the old In and Out no longer
+        // point at the same moments. Dropping them beats leaving them wrong.
+        inPoint = nil
+        outPoint = nil
         engine.playhead = min(range.lowerBound, max(clip.frameCount - 1, 0))
         engine.prepare(for: clip)
         fitAll()
@@ -717,6 +860,10 @@ struct EditorView: View {
         let count = marked.count
         clip.delete(ranges: marked)
         marked = []
+        // The timeline just changed length, so the old In and Out no longer
+        // point at the same moments. Dropping them beats leaving them wrong.
+        inPoint = nil
+        outPoint = nil
         selection = nil
         engine.playhead = 0
         engine.prepare(for: clip)
@@ -736,8 +883,16 @@ struct EditorView: View {
         preferLossless && Exporter.canCutLosslessly(
             source: clip.sourceURL,
             isPristine: clip.isPristine,
-            format: exportFormat
+            format: exportFormat,
+            codec: clip.sourceCodec
         )
+    }
+
+    /// What the export button will write, in its own words.
+    private var exportLabel: String {
+        if selection != nil { return "Export Selection" }
+        if inOutRange != nil { return "Export In→Out" }
+        return "Export"
     }
 
     private func trimSilence() {
@@ -745,6 +900,10 @@ struct EditorView: View {
         let removed = clip.trimSilence()
         selection = nil
         marked = []
+        // The timeline just changed length, so the old In and Out no longer
+        // point at the same moments. Dropping them beats leaving them wrong.
+        inPoint = nil
+        outPoint = nil
         engine.playhead = 0
         engine.prepare(for: clip)
         fitAll()
@@ -758,6 +917,9 @@ struct EditorView: View {
         if !keepSelection { selection = nil }
         if clip.frameCount == 0 { marked = [] }
         engine.playhead = min(engine.playhead, max(clip.frameCount - 1, 0))
+        // Undo can shorten the clip; never leave a flag standing past the end.
+        if let i = inPoint, i >= clip.frameCount { inPoint = nil }
+        if let o = outPoint, o > clip.frameCount { outPoint = nil }
     }
 
     // MARK: - Export
@@ -769,8 +931,23 @@ struct EditorView: View {
             return
         }
 
-        let range = snappedSelection() ?? 0..<clip.frameCount
-        let suffix = selection == nil ? "" : "Cut"
+        // What to write, in order of how deliberate it is: a live selection
+        // first, then the standing In and Out, then everything.
+        let range: Range<Int>
+        let suffix: String
+        if let picked = snappedSelection() {
+            range = picked
+            suffix = "Cut"
+        } else if let io = inOutRange {
+            range = clip.snapped(io, enabled: snapToZero)
+            suffix = Exporter.rangeSuffix(
+                startSeconds: Double(io.lowerBound) / clip.sampleRate,
+                endSeconds: Double(io.upperBound) / clip.sampleRate
+            )
+        } else {
+            range = 0..<clip.frameCount
+            suffix = ""
+        }
 
         let panel = NSSavePanel()
         panel.nameFieldStringValue = Exporter.suggestedName(

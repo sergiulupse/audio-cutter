@@ -45,6 +45,11 @@ struct DecodedAudio {
     var sourceURL: URL
     /// The format we decoded from, used only for the info line in the UI.
     var sourceDescription: String
+    /// The codec of the compressed audio on disk ('aac ', '.mp3', 'lpcm'...).
+    /// The lossless cut checks this, because copying frames into an .m4a only
+    /// works when they are AAC to begin with. A video file's extension says
+    /// nothing about its audio: a camera MOV is often uncompressed PCM.
+    var sourceCodec: AudioFormatID = 0
 }
 
 @MainActor
@@ -63,6 +68,7 @@ final class AudioClip: ObservableObject {
     @Published private(set) var sampleRate: Double = 44_100
     @Published private(set) var sourceURL: URL?
     @Published private(set) var sourceDescription: String = ""
+    @Published private(set) var sourceCodec: AudioFormatID = 0
     /// The zoomed-out drawing summary, one array per channel.
     @Published private(set) var mip: [[Peak]] = []
     /// Bumped every time the samples change, so views know to redraw.
@@ -76,6 +82,23 @@ final class AudioClip: ObservableObject {
     /// shortcut is off the table, so any edit clears this.
     @Published private(set) var isPristine = false
 
+    /// Where each stretch of the audio in memory came from in the original
+    /// file, as a list of source-sample ranges played back to back.
+    ///
+    /// WHY THIS EXISTS
+    /// ----------------------------------------------------------------------
+    /// A freshly opened file maps one to one: sample 1,000 in memory is sample
+    /// 1,000 on disk, so the map is a single range covering the whole file.
+    /// Delete the first ten seconds and that stops being true: what now sits at
+    /// 0:00 came from 0:10 in the file. The audio does not care, but a video
+    /// playing alongside does, because the picture is still the original file.
+    ///
+    /// So every cut also cuts this map, the same way. Asking "which moment of
+    /// the original is under the playhead?" is then a walk along the list, and
+    /// the video can jump across a cut exactly where the audio does. Gain,
+    /// fades and silence do not move anything in time, so they leave it alone.
+    @Published private(set) var sourceMap: [Range<Int>] = []
+
     /// Every edit pushes a full snapshot here first, which is the simplest
     /// undo that can possibly work.
     ///
@@ -88,7 +111,7 @@ final class AudioClip: ObservableObject {
     /// So the history is capped by *bytes* as well as by count. Oldest
     /// snapshots are dropped until the history fits the budget, and one step
     /// is always kept so undo never silently becomes a no-op.
-    private var undoStack: [(channels: [[Float]], frames: Int)] = []
+    private var undoStack: [(channels: [[Float]], frames: Int, map: [Range<Int>])] = []
     private let undoLimit = 24
     private let undoByteBudget = 1_500_000_000      // 1.5 GB of history
     @Published private(set) var canUndo = false
@@ -158,6 +181,7 @@ final class AudioClip: ObservableObject {
         guard channels.first?.isEmpty == false else {
             throw CutterError.message("Nothing could be decoded from that file.")
         }
+        let codec = file.fileFormat.streamDescription.pointee.mFormatID
 
         let ext = url.pathExtension.uppercased()
         let chDesc: String
@@ -174,7 +198,8 @@ final class AudioClip: ObservableObject {
             channels: channels,
             sampleRate: format.sampleRate,
             sourceURL: url,
-            sourceDescription: desc
+            sourceDescription: desc,
+            sourceCodec: codec
         )
     }
 
@@ -185,6 +210,8 @@ final class AudioClip: ObservableObject {
         sampleRate = decoded.sampleRate
         sourceURL = decoded.sourceURL
         sourceDescription = decoded.sourceDescription
+        sourceCodec = decoded.sourceCodec
+        sourceMap = [0..<frameCount]
         undoStack.removeAll()
         canUndo = false
         isPristine = true
@@ -197,6 +224,8 @@ final class AudioClip: ObservableObject {
         frameCount = 0
         sourceURL = nil
         sourceDescription = ""
+        sourceCodec = 0
+        sourceMap = []
         mip = []
         undoStack.removeAll()
         canUndo = false
@@ -304,7 +333,7 @@ final class AudioClip: ObservableObject {
         // which makes it the one reliable place to record that the audio in
         // memory no longer matches the file on disk.
         isPristine = false
-        undoStack.append((channels, frameCount))
+        undoStack.append((channels, frameCount, sourceMap))
 
         // Trim by count first, then by weight. `count > 1` guards both loops so
         // the most recent snapshot survives even if it alone exceeds the
@@ -323,6 +352,7 @@ final class AudioClip: ObservableObject {
         guard let last = undoStack.popLast() else { return }
         channels = last.channels
         frameCount = last.frames
+        sourceMap = last.map
         canUndo = !undoStack.isEmpty
         rebuildMip()
         revision += 1
@@ -338,6 +368,7 @@ final class AudioClip: ObservableObject {
         snapshot()
         channels = channels.map { Array($0[r]) }
         frameCount = channels[0].count
+        sourceMap = AudioClip.remap(sourceMap, keeping: [r])
         applyEdgeFades()
         finishEdit()
     }
@@ -356,12 +387,16 @@ final class AudioClip: ObservableObject {
         guard totalRemoved > 0, totalRemoved < frameCount else { return }
 
         snapshot()
+        // The map keeps whatever the delete leaves: the gaps between the
+        // removed ranges, worked out before the samples move.
+        let survivors = AudioClip.complement(of: cleaned, within: 0..<frameCount)
         for r in cleaned.reversed() {
             for ch in channels.indices {
                 channels[ch].removeSubrange(r)
             }
         }
         frameCount = channels[0].count
+        sourceMap = AudioClip.remap(sourceMap, keeping: survivors)
         applyEdgeFades()
         finishEdit()
     }
@@ -477,6 +512,80 @@ final class AudioClip: ObservableObject {
             }
         }
         finishEdit()
+    }
+
+    // MARK: - Source map
+
+    /// The sample in the original file that sits at `frame` in memory.
+    ///
+    /// Walks the map, counting how much audio each stretch contributes, until
+    /// it finds the stretch that contains `frame`. Positions past the end land
+    /// on the last sample, so the video holds its final picture rather than
+    /// jumping back to the start.
+    func sourceFrame(forTimelineFrame frame: Int) -> Int {
+        AudioClip.sourceFrame(forTimelineFrame: frame, in: sourceMap)
+    }
+
+    nonisolated static func sourceFrame(
+        forTimelineFrame frame: Int,
+        in map: [Range<Int>]
+    ) -> Int {
+        guard let last = map.last else { return frame }
+        var start = 0                          // timeline position of this stretch
+        for segment in map {
+            if frame < start + segment.count {
+                return segment.lowerBound + max(frame - start, 0)
+            }
+            start += segment.count
+        }
+        return max(last.upperBound - 1, last.lowerBound)
+    }
+
+    /// A new map holding only the parts of `map` that fall inside `keep`,
+    /// where `keep` is in timeline samples, sorted and not overlapping.
+    ///
+    /// Picture the map as a strip of film made of spliced pieces. `keep` says
+    /// which stretches of that strip to keep, measured along the strip. This
+    /// cuts each piece wherever a kept stretch starts or ends inside it.
+    nonisolated static func remap(
+        _ map: [Range<Int>],
+        keeping keep: [Range<Int>]
+    ) -> [Range<Int>] {
+        var out: [Range<Int>] = []
+        var start = 0                          // timeline position of this piece
+        for segment in map {
+            let end = start + segment.count
+            for k in keep {
+                let lo = max(k.lowerBound, start)
+                let hi = min(k.upperBound, end)
+                guard hi > lo else { continue }
+                let piece = (segment.lowerBound + lo - start)..<(segment.lowerBound + hi - start)
+                // Two neighbours that still run on in the original file are
+                // one stretch, not two. Keeps the map short after many cuts.
+                if let tail = out.last, tail.upperBound == piece.lowerBound {
+                    out[out.count - 1] = tail.lowerBound..<piece.upperBound
+                } else {
+                    out.append(piece)
+                }
+            }
+            start = end
+        }
+        return out
+    }
+
+    /// Everything in `whole` that is not covered by `ranges` (sorted, merged).
+    nonisolated static func complement(
+        of ranges: [Range<Int>],
+        within whole: Range<Int>
+    ) -> [Range<Int>] {
+        var out: [Range<Int>] = []
+        var cursor = whole.lowerBound
+        for r in ranges {
+            if r.lowerBound > cursor { out.append(cursor..<r.lowerBound) }
+            cursor = max(cursor, r.upperBound)
+        }
+        if cursor < whole.upperBound { out.append(cursor..<whole.upperBound) }
+        return out
     }
 
     // MARK: - Edit plumbing
