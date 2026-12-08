@@ -198,7 +198,7 @@ struct EditorView: View {
                 snapToZero: snapToZero,
                 inPoint: $inPoint,
                 outPoint: $outPoint,
-                savedSpans: clip.spans.map(\.range),
+                savedSpans: clip.spans,
                 onOptionClick: { setIn(at: $0) }
             )
             .background(

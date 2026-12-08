@@ -91,8 +91,11 @@ struct WaveTransform: Equatable {
     /// Keep the view inside the clip after zooming or panning.
     func clamped(frameCount: Int, width: CGFloat) -> WaveTransform {
         var copy = self
-        let visible = Int(Double(width) * framesPerPoint)
-        copy.framesPerPoint = max(0.02, min(framesPerPoint, max(Double(frameCount), 1)))
+        // Zoomed out as far as it goes means the whole clip exactly fills the
+        // width. Any further only adds empty space after the end.
+        let widest = max(Double(frameCount) / Double(max(width, 1)), 0.02)
+        copy.framesPerPoint = max(0.02, min(framesPerPoint, widest))
+        let visible = Int(Double(width) * copy.framesPerPoint)
         let maxStart = max(0, frameCount - visible)
         copy.startFrame = max(0, min(startFrame, maxStart))
         return copy
@@ -121,7 +124,7 @@ struct WaveformView: View {
     private static let flagGrab: CGFloat = 7
 
     /// Saved spans, drawn as thin bars along the bottom of the ruler.
-    var savedSpans: [Range<Int>] = []
+    var savedSpans: [SavedSpan] = []
     /// Option + click on the waveform: set In at this sample.
     var onOptionClick: (Int) -> Void = { _ in }
 
@@ -197,7 +200,7 @@ struct WaveformView: View {
 
             // Saved spans: a thin bar each along the foot of the ruler, so you
             // can see where they are without them crowding the waveform.
-            for span in savedSpans {
+            for span in savedSpans.map(\.range) {
                 let x0 = max(transform.x(forFrame: span.lowerBound), 0)
                 let x1 = min(transform.x(forFrame: span.upperBound), size.width)
                 guard x1 > x0 else { continue }
@@ -372,6 +375,40 @@ struct WaveformView: View {
                         at: CGPoint(x: 8, y: top + 10),
                         anchor: .leading
                     )
+                }
+            }
+
+            // Saved span names: a small tag at the top of the lanes where
+            // each span starts, with a thin line across the span's length.
+            // The name is cut off at the span's end so neighbouring tags never
+            // run into each other.
+            for span in savedSpans {
+                let x0 = transform.x(forFrame: span.range.lowerBound)
+                let x1 = transform.x(forFrame: span.range.upperBound)
+                guard x1 > 0, x0 < canvasSize.width else { continue }
+                let left = max(x0, 0)
+                let right = min(x1, canvasSize.width)
+
+                var line = Path()
+                line.move(to: CGPoint(x: left, y: 1))
+                line.addLine(to: CGPoint(x: right, y: 1))
+                context.stroke(line, with: .color(Theme.spanBar), lineWidth: 2)
+
+                let label = context.resolve(
+                    Text(span.name)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.black)
+                )
+                let textSize = label.measure(in: CGSize(width: 1000, height: 20))
+                let tagWidth = min(textSize.width + 10, right - left)
+                guard tagWidth > 12 else { continue }
+                let tag = CGRect(x: left, y: 3, width: tagWidth, height: textSize.height + 3)
+                context.drawLayer { layer in
+                    layer.clip(to: Path(tag))
+                    layer.fill(Path(roundedRect: tag, cornerRadius: 3),
+                               with: .color(Theme.inOutText.opacity(0.85)))
+                    layer.draw(label, at: CGPoint(x: tag.minX + 5, y: tag.midY),
+                               anchor: .leading)
                 }
             }
 
