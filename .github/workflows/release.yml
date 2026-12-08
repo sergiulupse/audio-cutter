@@ -39,7 +39,7 @@ jobs:
           files: build/Audio-Cutter.dmg
           generate_release_notes: true
           body: |
-            Open an audio file, select the part you want, export it.
+            Open an audio or video file, select the part you want, export the audio.
 
             If it helps you - great! I will add more features in the future, you don't have to credit anybody.
 
