@@ -9,6 +9,8 @@
 //
 //    The ruler (thin strip on top)
 //      drag       move the playhead and scrub the audio, tape style
+//      drag a flag  move the In or Out point, scrubbing as it goes so you
+//                 hear (and on a video, see) where it lands
 //
 //    The waveform (everything below)
 //      drag       select a range, and scrub as the edge moves so you hear
@@ -103,6 +105,18 @@ struct WaveformView: View {
     @Binding var transform: WaveTransform
     var marked: [Range<Int>]
     var snapToZero: Bool
+    /// The In and Out points, in samples. Either can be nil on its own: an In
+    /// with no Out runs to the end, an Out with no In starts at the beginning.
+    @Binding var inPoint: Int?
+    @Binding var outPoint: Int?
+
+    /// Which flag the current ruler drag is carrying, if any. Decided once,
+    /// on mouse-down, so a fast drag never swaps flags halfway through.
+    private enum RulerDrag { case scrub, movingIn, movingOut }
+    @State private var rulerDrag: RulerDrag?
+
+    /// How close to a flag, in points, a mouse-down must land to grab it.
+    private static let flagGrab: CGFloat = 7
 
     /// Set while a selection drag is in flight, so we can extend from the
     /// original anchor rather than from the last mouse position.
@@ -170,6 +184,25 @@ struct WaveformView: View {
                 t += step
             }
 
+            // In and Out flags: a bracket shape, [ for In and ] for Out,
+            // standing on the ruler like the marks on an edit controller.
+            for (frame, isIn) in [(inPoint, true), (outPoint, false)] {
+                guard let frame else { continue }
+                let x = transform.x(forFrame: frame)
+                guard x >= -8, x <= size.width + 8 else { continue }
+                let w: CGFloat = 7
+                var flag = Path()
+                flag.move(to: CGPoint(x: x, y: 2))
+                flag.addLine(to: CGPoint(x: x, y: size.height))
+                // The short arm points into the kept span.
+                let arm = isIn ? x + w : x - w
+                flag.move(to: CGPoint(x: x, y: 2))
+                flag.addLine(to: CGPoint(x: arm, y: 2))
+                flag.move(to: CGPoint(x: x, y: size.height - 1))
+                flag.addLine(to: CGPoint(x: arm, y: size.height - 1))
+                context.stroke(flag, with: .color(Theme.inOutEdge), lineWidth: 2)
+            }
+
             // Playhead flag
             let px = transform.x(forFrame: engine.playhead)
             if px >= 0, px <= size.width {
@@ -185,11 +218,40 @@ struct WaveformView: View {
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
                     guard clip.frameCount > 0 else { return }
+                    if rulerDrag == nil {
+                        rulerDrag = grabbedFlag(atX: value.startLocation.x)
+                    }
                     let frame = clampFrame(transform.frame(forX: value.location.x))
-                    engine.scrub(to: frame)
+
+                    // In and Out can never cross: each stops one sample short
+                    // of the other, so the span between them is never empty.
+                    switch rulerDrag {
+                    case .movingIn:
+                        let limit = (outPoint ?? clip.frameCount) - 1
+                        inPoint = max(0, min(frame, limit))
+                        engine.scrub(to: inPoint ?? frame)
+                    case .movingOut:
+                        let limit = (inPoint ?? 0) + 1
+                        outPoint = min(clip.frameCount, max(frame, limit))
+                        engine.scrub(to: clampFrame(outPoint ?? frame))
+                    default:
+                        engine.scrub(to: frame)
+                    }
                 }
-                .onEnded { _ in engine.endScrub() }
+                .onEnded { _ in
+                    rulerDrag = nil
+                    engine.endScrub()
+                }
         )
+    }
+
+    /// The flag under a mouse-down, or plain scrubbing if none is close.
+    /// When both flags are close (zoomed far out), the nearer one wins.
+    private func grabbedFlag(atX x: CGFloat) -> RulerDrag {
+        let distIn = inPoint.map { abs(transform.x(forFrame: $0) - x) } ?? .infinity
+        let distOut = outPoint.map { abs(transform.x(forFrame: $0) - x) } ?? .infinity
+        guard min(distIn, distOut) <= Self.flagGrab else { return .scrub }
+        return distIn <= distOut ? .movingIn : .movingOut
     }
 
     /// 0.001, 0.002, 0.005, 0.01 ... the spacings that look deliberate.
@@ -216,7 +278,7 @@ struct WaveformView: View {
 
             guard clip.frameCount > 0, clip.channelCount > 0 else {
                 context.draw(
-                    Text("Drop an audio file here, or press ⌘O")
+                    Text("Drop an audio or video file here, or press ⌘O")
                         .font(.system(size: 13))
                         .foregroundColor(Theme.textDim),
                     at: CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
@@ -244,6 +306,16 @@ struct WaveformView: View {
                 drawLaneBackground(in: &context, rect: laneRect(channel))
             }
 
+            // The In to Out span goes down first and quietest: it is a
+            // standing mark you work around, not the thing you are doing now.
+            if inPoint != nil || outPoint != nil {
+                let lo = inPoint ?? 0
+                let hi = outPoint ?? clip.frameCount
+                if hi > lo {
+                    paintRegion(lo..<hi, in: &context, size: canvasSize,
+                                fill: Theme.inOutFill, edge: Theme.inOutEdge)
+                }
+            }
             for region in marked {
                 paintRegion(region, in: &context, size: canvasSize,
                             fill: Theme.markFill, edge: Theme.markEdge)

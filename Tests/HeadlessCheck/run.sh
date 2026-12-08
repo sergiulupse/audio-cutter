@@ -66,6 +66,13 @@ if command -v ffmpeg >/dev/null; then
   echo "  ffmpeg found: adding MP3 and FLAC fixtures"
   ffmpeg -hide_banner -loglevel error -y -i test.wav -c:a libmp3lame -b:a 192k test.mp3
   ffmpeg -hide_banner -loglevel error -y -i test.wav -c:a flac test.flac
+  # Two short videos with the same tone as sound: an MP4 with AAC audio, the
+  # usual phone and web case, and a MOV with uncompressed PCM, the usual
+  # camera case. The second must NOT be offered a lossless M4A copy.
+  ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc=size=320x180:rate=25 \
+    -i test.wav -t 2 -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest video_aac.mp4
+  ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc=size=320x180:rate=25 \
+    -i test.wav -t 2 -c:v libx264 -pix_fmt yuv420p -c:a pcm_s16le -shortest video_pcm.mov
 else
   echo "  ffmpeg not installed: MP3, FLAC and lossless-cut checks will be skipped"
 fi

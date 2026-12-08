@@ -31,6 +31,11 @@ enum Theme {
     static let markFill = Color(red: 0.36, green: 0.62, blue: 0.98).opacity(0.16)
     static let markEdge = Color(red: 0.36, green: 0.62, blue: 0.98).opacity(0.55)
 
+    // In and Out: green, the colour of "this is what goes out the door".
+    static let inOutFill = Color(red: 0.38, green: 0.86, blue: 0.56).opacity(0.10)
+    static let inOutEdge = Color(red: 0.38, green: 0.86, blue: 0.56).opacity(0.90)
+    static let inOutText = Color(red: 0.38, green: 0.86, blue: 0.56)
+
     static let playhead = Color.white
     static let text = Color.white.opacity(0.92)
     static let textDim = Color.white.opacity(0.45)
