@@ -13,7 +13,7 @@ on:
 jobs:
   build:
     name: Build the app
-    runs-on: macos-14
+    runs-on: macos-15   # macos-14 was retired by GitHub on 2026-11-02
     steps:
       - uses: actions/checkout@v4
 
@@ -32,7 +32,7 @@ jobs:
 
   check:
     name: Headless checks
-    runs-on: macos-14
+    runs-on: macos-15   # macos-14 was retired by GitHub on 2026-11-02
     steps:
       - uses: actions/checkout@v4
 
@@ -53,7 +53,7 @@ jobs:
 
   check-without-ffmpeg:
     name: Headless checks, no ffmpeg
-    runs-on: macos-14
+    runs-on: macos-15   # macos-14 was retired by GitHub on 2026-11-02
     steps:
       - uses: actions/checkout@v4
 
