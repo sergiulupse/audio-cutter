@@ -28,7 +28,14 @@ jobs:
 
       - name: Verify the disk image opens
         run: |
-          hdiutil attach build/Audio-Cutter.dmg -nobrowse -readonly -mountpoint /tmp/dmg
+          # The image can still be busy for a moment right after it is
+          # written (macos-15 runners answer "Resource temporarily
+          # unavailable"), so try a few times before calling it broken.
+          for attempt in 1 2 3 4 5; do
+            hdiutil attach build/Audio-Cutter.dmg -nobrowse -readonly -mountpoint /tmp/dmg && break
+            [ "$attempt" = 5 ] && { echo "could not mount the dmg"; exit 1; }
+            sleep 5
+          done
           test -d "/tmp/dmg/Audio Cutter.app" || { echo "app missing from dmg"; exit 1; }
           hdiutil detach /tmp/dmg -quiet
           echo "disk image is sound"
