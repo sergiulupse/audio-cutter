@@ -27,6 +27,13 @@ func skip(_ label: String, _ why: String) {
     skipped += 1
 }
 
+extension AudioClip {
+    /// The untouched sample at `index` of test.wav, for before/after checks.
+    static func decodeFirst(_ dir: URL, at index: Int) -> Float {
+        (try? decode(url: dir.appendingPathComponent("test.wav")))?.channels[0][index] ?? .nan
+    }
+}
+
 MainActor.assumeIsolated { try! run() }
 
 @MainActor func run() throws {
@@ -263,6 +270,79 @@ MainActor.assumeIsolated { try! run() }
     check("export names carry the In and Out times",
           Exporter.rangeSuffix(startSeconds: 72.5, endSeconds: 105) == "01m12.5s-01m45.0s",
           Exporter.rangeSuffix(startSeconds: 72.5, endSeconds: 105))
+
+    // MARK: Loudness
+
+    do {
+        // The BS.1770 sanity check: a 997 Hz sine at half amplitude in both
+        // channels reads -6.0 LUFS. The K-weighting adds about +0.7 dB at that
+        // frequency and the -0.691 offset in the formula takes it back off.
+        let rate = 48_000.0
+        let tone = (0..<Int(rate * 3)).map { Float(0.5 * sin(2 * .pi * 997 * Double($0) / rate)) }
+        let tl = Loudness.integrated(channels: [tone, tone], range: 0..<tone.count, sampleRate: rate) ?? 0
+        check("a reference tone measures -6.0 LUFS", abs(tl + 6.02) < 0.15,
+              String(format: "%.2f LUFS", tl))
+
+        // Gating: two seconds of silence around the tone must not drag it
+        // down. Ungated, it would read about -9.4. The standard still counts
+        // the few blocks that straddle an edge (half tone, half silence), so
+        // the honest answer lands a little under the bare tone, near -6.4.
+        let gap = [Float](repeating: 0, count: Int(rate * 2))
+        let padded = gap + tone + gap
+        let pl = Loudness.integrated(channels: [padded, padded], range: 0..<padded.count, sampleRate: rate) ?? 0
+        check("silence is gated out of the average", abs(pl - tl) < 0.6,
+              String(format: "%.2f vs %.2f", pl, tl))
+
+        check("pure silence has no loudness",
+              Loudness.integrated(channels: [gap], range: 0..<gap.count, sampleRate: rate) == nil)
+
+        // The ear's curve: 40 Hz at the same level reads quieter than 997 Hz.
+        let bass = (0..<Int(rate * 3)).map { Float(0.5 * sin(2 * .pi * 40 * Double($0) / rate)) }
+        let bl = Loudness.integrated(channels: [bass, bass], range: 0..<bass.count, sampleRate: rate) ?? 0
+        check("deep bass counts for less, as it does to the ear", bl < tl - 0.5,
+              String(format: "%.2f LUFS", bl))
+
+        let plan = Loudness.matchGain(current: -30, target: -18, peak: 0.5)
+        check("matching stops at the peak ceiling and says how short",
+              abs(plan.gainDB - 20 * log10(0.966 / 0.5)) < 0.01 && plan.shortByDB > 6,
+              String(format: "%+.2f dB, short %.2f", plan.gainDB, plan.shortByDB))
+        let free = Loudness.matchGain(current: -24, target: -18, peak: 0.1)
+        check("matching reaches the target when there is headroom",
+              abs(free.gainDB - 6) < 0.001 && free.shortByDB == 0)
+
+        let gained = AudioClip()
+        gained.adopt(try AudioClip.decode(url: dir.appendingPathComponent("test.wav")))
+        var mid = gained.frameCount / 2
+        // Pick a sample well away from a zero crossing, or the ratio is noise.
+        while abs(gained.sample(channel: 0, at: mid)) < 0.3 { mid += 1 }
+        let before = gained.sample(channel: 0, at: mid)
+        gained.applyGain((mid - 4410)..<(mid + 4410), dB: 6)
+        let after = gained.sample(channel: 0, at: mid)
+        check("gain on a range raises the middle by the right amount",
+              abs(after / before - Float(pow(10, 6.0 / 20))) < 0.01)
+        check("gain leaves the audio outside the range alone",
+              gained.sample(channel: 0, at: 10) == AudioClip.decodeFirst(dir, at: 10))
+    }
+
+    // MARK: Saved spans
+
+    do {
+        let spanned = AudioClip()
+        spanned.adopt(try AudioClip.decode(url: dir.appendingPathComponent("test.wav")))
+        let q = spanned.frameCount / 4
+        spanned.spans = [SavedSpan(name: "A", range: (2 * q)..<(3 * q))]
+        spanned.delete(0..<q)
+        check("a span slides left when audio before it is deleted",
+              spanned.spans.first?.range == q..<(2 * q),
+              "\(String(describing: spanned.spans.first?.range))")
+        spanned.spans[0].name = "Renamed"
+        spanned.undo()
+        check("undo puts the span back and keeps its new name",
+              spanned.spans.first?.range == (2 * q)..<(3 * q)
+                && spanned.spans.first?.name == "Renamed")
+        spanned.delete((2 * q)..<(3 * q))
+        check("a span whose audio is all deleted disappears", spanned.spans.isEmpty)
+    }
 
     // MARK: Video files
 

@@ -38,9 +38,18 @@ final class InputMonitors: ObservableObject {
     var onKeyDown: ((NSEvent) -> Bool)?
     /// Return true when the scroll has been handled.
     var onScroll: ((NSEvent) -> Bool)?
+    /// Right mouse button pressed. SwiftUI has no right-click gesture apart
+    /// from context menus, so Option + right click (set Out) comes through
+    /// here.
+    var onRightMouseDown: ((NSEvent) -> Bool)?
+    /// Middle button (or any extra button) pressed, dragged, released. Used
+    /// for panning the waveform the way a 3D viewport pans.
+    var onOtherMouse: ((NSEvent) -> Bool)?
 
     private var keyMonitor: Any?
     private var scrollMonitor: Any?
+    private var rightMonitor: Any?
+    private var otherMonitor: Any?
 
     func start() {
         guard keyMonitor == nil else { return }
@@ -56,18 +65,35 @@ final class InputMonitors: ObservableObject {
             guard let self, self.shouldHandle(event) else { return event }
             return (self.onScroll?(event) ?? false) ? nil : event
         }
+
+        rightMonitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown]) {
+            [weak self] event in
+            guard let self, self.shouldHandle(event) else { return event }
+            return (self.onRightMouseDown?(event) ?? false) ? nil : event
+        }
+
+        otherMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.otherMouseDown, .otherMouseDragged, .otherMouseUp]
+        ) { [weak self] event in
+            guard let self, self.shouldHandle(event) else { return event }
+            return (self.onOtherMouse?(event) ?? false) ? nil : event
+        }
     }
 
     func stop() {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
+        if let rightMonitor { NSEvent.removeMonitor(rightMonitor) }
+        if let otherMonitor { NSEvent.removeMonitor(otherMonitor) }
         keyMonitor = nil
         scrollMonitor = nil
+        rightMonitor = nil
+        otherMonitor = nil
     }
 
     deinit {
         // deinit is not main-actor isolated, so copy the tokens out first.
-        let tokens = [keyMonitor, scrollMonitor].compactMap { $0 }
+        let tokens = [keyMonitor, scrollMonitor, rightMonitor, otherMonitor].compactMap { $0 }
         for token in tokens { NSEvent.removeMonitor(token) }
     }
 

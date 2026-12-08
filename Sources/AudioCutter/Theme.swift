@@ -36,6 +36,9 @@ enum Theme {
     static let inOutEdge = Color(red: 0.38, green: 0.86, blue: 0.56).opacity(0.90)
     static let inOutText = Color(red: 0.38, green: 0.86, blue: 0.56)
 
+    // Saved spans: a muted version of the In/Out green.
+    static let spanBar = Color(red: 0.38, green: 0.86, blue: 0.56).opacity(0.45)
+
     static let playhead = Color.white
     static let text = Color.white.opacity(0.92)
     static let textDim = Color.white.opacity(0.45)

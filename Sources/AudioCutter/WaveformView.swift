@@ -15,7 +15,9 @@
 //    The waveform (everything below)
 //      drag       select a range, and scrub as the edge moves so you hear
 //                 where you are landing
-//      click      move the playhead
+//      click      move the playhead (while playing, playback jumps there)
+//      shift-click  select from the playhead (or stretch the selection) to here
+//      option-click   set In here; option + right click sets Out
 //      double     select the whole clip
 //      pinch      zoom
 //
@@ -118,6 +120,15 @@ struct WaveformView: View {
     /// How close to a flag, in points, a mouse-down must land to grab it.
     private static let flagGrab: CGFloat = 7
 
+    /// Saved spans, drawn as thin bars along the bottom of the ruler.
+    var savedSpans: [Range<Int>] = []
+    /// Option + click on the waveform: set In at this sample.
+    var onOptionClick: (Int) -> Void = { _ in }
+
+    /// Where the playhead stood when a shift-click began, before the click
+    /// itself could move it. The selection is drawn from here.
+    @State private var shiftAnchor: Int?
+
     /// Set while a selection drag is in flight, so we can extend from the
     /// original anchor rather than from the last mouse position.
     @State private var dragAnchor: Int?
@@ -184,6 +195,18 @@ struct WaveformView: View {
                 t += step
             }
 
+            // Saved spans: a thin bar each along the foot of the ruler, so you
+            // can see where they are without them crowding the waveform.
+            for span in savedSpans {
+                let x0 = max(transform.x(forFrame: span.lowerBound), 0)
+                let x1 = min(transform.x(forFrame: span.upperBound), size.width)
+                guard x1 > x0 else { continue }
+                context.fill(
+                    Path(CGRect(x: x0, y: size.height - 4, width: max(x1 - x0, 2), height: 3)),
+                    with: .color(Theme.spanBar)
+                )
+            }
+
             // In and Out flags: a bracket shape, [ for In and ] for Out,
             // standing on the ruler like the marks on an edit controller.
             for (frame, isIn) in [(inPoint, true), (outPoint, false)] {
@@ -220,6 +243,8 @@ struct WaveformView: View {
                     guard clip.frameCount > 0 else { return }
                     if rulerDrag == nil {
                         rulerDrag = grabbedFlag(atX: value.startLocation.x)
+                        // Moving the playhead by hand: back to normal speed.
+                        engine.playheadMoved()
                     }
                     let frame = clampFrame(transform.frame(forX: value.location.x))
 
@@ -494,13 +519,24 @@ struct WaveformView: View {
                     dragAnchor = clampFrame(
                         transform.frame(forX: value.startLocation.x)
                     )
+                    // A click on the waveform takes the keyboard back from
+                    // any text field (a span name), so Space works again.
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                    let flags = NSEvent.modifierFlags
+                    shiftAnchor = flags.contains(.shift) ? engine.playhead : nil
                 }
                 guard let anchor = dragAnchor else { return }
 
                 // Below the slop it is still a click in progress: move the
-                // playhead and do not invent a selection yet.
+                // playhead and do not invent a selection yet. Not for shift or
+                // option clicks, which must not move it, and not while
+                // playing, where the jump happens on release.
                 guard travelled > Self.clickSlop else {
-                    engine.playhead = current
+                    let flags = NSEvent.modifierFlags
+                    if !engine.isPlaying,
+                       !flags.contains(.shift), !flags.contains(.option) {
+                        engine.playhead = current
+                    }
                     return
                 }
 
@@ -516,11 +552,51 @@ struct WaveformView: View {
                 engine.scrub(to: current)
             }
             .onEnded { value in
-                defer { dragAnchor = nil }
+                defer {
+                    dragAnchor = nil
+                    shiftAnchor = nil
+                }
                 engine.endScrub()
                 guard clip.frameCount > 0 else { return }
 
                 let travelled = abs(value.location.x - value.startLocation.x)
+                let clicked = clampFrame(transform.frame(forX: value.location.x))
+                let flags = NSEvent.modifierFlags
+
+                // Option + click: set In here. Nothing else changes.
+                if travelled <= Self.clickSlop, flags.contains(.option) {
+                    onOptionClick(clicked)
+                    return
+                }
+
+                // Shift + click: select between the playhead and here. With a
+                // selection already up, stretch its nearer edge to here
+                // instead, which is how every editor extends a selection.
+                if travelled <= Self.clickSlop, let from = shiftAnchor {
+                    if let current = selection {
+                        let lo = clicked < current.lowerBound ? clicked : current.lowerBound
+                        let hi = clicked >= current.upperBound ? clicked + 1 : current.upperBound
+                        // A click inside the selection pulls the nearer edge in.
+                        if clicked > current.lowerBound, clicked < current.upperBound {
+                            let nearStart = clicked - current.lowerBound < current.upperBound - clicked
+                            selection = clip.snapped(
+                                nearStart ? clicked..<current.upperBound : current.lowerBound..<clicked,
+                                enabled: snapToZero
+                            )
+                        } else {
+                            selection = clip.snapped(lo..<hi, enabled: snapToZero)
+                        }
+                    } else if clicked != from {
+                        selection = clip.snapped(
+                            min(from, clicked)..<max(from, clicked),
+                            enabled: snapToZero
+                        )
+                    }
+                    lastClickTime = nil
+                    lastClickX = nil
+                    return
+                }
+
                 if travelled <= Self.clickSlop {
                     let now = Date()
                     // Two clicks close together in both time and place select
@@ -538,13 +614,12 @@ struct WaveformView: View {
                     }
 
                     // A single click: place the playhead, clear any selection,
-                    // and remember it in case a second one follows.
+                    // and remember it in case a second one follows. While
+                    // playing, playback carries on from the new spot.
                     lastClickTime = now
                     lastClickX = value.location.x
-                    engine.playhead = clampFrame(
-                        transform.frame(forX: value.location.x)
-                    )
                     selection = nil
+                    engine.seek(to: clicked, range: 0..<clip.frameCount)
                     return
                 }
 

@@ -83,7 +83,8 @@ swiftc -O -o checker main.swift \
   "$SRC/AudioClip.swift" \
   "$SRC/Snapping.swift" \
   "$SRC/Exporter.swift" \
-  "$SRC/PlaybackEngine.swift"
+  "$SRC/PlaybackEngine.swift" \
+  "$SRC/Loudness.swift"
 
 echo "> Running..."
 ./checker

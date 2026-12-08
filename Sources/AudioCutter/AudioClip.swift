@@ -36,6 +36,20 @@ struct Peak {
     static let zero = Peak(min: 0, max: 0)
 }
 
+/// A stretch of the clip you saved to come back to, with a name you choose.
+struct SavedSpan: Identifiable, Equatable {
+    let id: UUID
+    var name: String
+    /// In samples, on the current timeline. Kept up to date through cuts.
+    var range: Range<Int>
+
+    init(name: String, range: Range<Int>) {
+        id = UUID()
+        self.name = name
+        self.range = range
+    }
+}
+
 /// The raw result of decoding a file. Deliberately a plain value type with no
 /// main-actor requirement, so decoding can happen on a background thread and
 /// then be handed to the UI in one piece.
@@ -99,6 +113,11 @@ final class AudioClip: ObservableObject {
     /// fades and silence do not move anything in time, so they leave it alone.
     @Published private(set) var sourceMap: [Range<Int>] = []
 
+    /// The spans you saved to come back to. They live in the document rather
+    /// than in the window because cuts move them: delete a stretch before a
+    /// span and the span slides left with the audio, and undo puts it back.
+    @Published var spans: [SavedSpan] = []
+
     /// Every edit pushes a full snapshot here first, which is the simplest
     /// undo that can possibly work.
     ///
@@ -111,7 +130,7 @@ final class AudioClip: ObservableObject {
     /// So the history is capped by *bytes* as well as by count. Oldest
     /// snapshots are dropped until the history fits the budget, and one step
     /// is always kept so undo never silently becomes a no-op.
-    private var undoStack: [(channels: [[Float]], frames: Int, map: [Range<Int>])] = []
+    private var undoStack: [(channels: [[Float]], frames: Int, map: [Range<Int>], spans: [SavedSpan])] = []
     private let undoLimit = 24
     private let undoByteBudget = 1_500_000_000      // 1.5 GB of history
     @Published private(set) var canUndo = false
@@ -212,6 +231,7 @@ final class AudioClip: ObservableObject {
         sourceDescription = decoded.sourceDescription
         sourceCodec = decoded.sourceCodec
         sourceMap = [0..<frameCount]
+        spans = []
         undoStack.removeAll()
         canUndo = false
         isPristine = true
@@ -226,6 +246,7 @@ final class AudioClip: ObservableObject {
         sourceDescription = ""
         sourceCodec = 0
         sourceMap = []
+        spans = []
         mip = []
         undoStack.removeAll()
         canUndo = false
@@ -333,7 +354,7 @@ final class AudioClip: ObservableObject {
         // which makes it the one reliable place to record that the audio in
         // memory no longer matches the file on disk.
         isPristine = false
-        undoStack.append((channels, frameCount, sourceMap))
+        undoStack.append((channels, frameCount, sourceMap, spans))
 
         // Trim by count first, then by weight. `count > 1` guards both loops so
         // the most recent snapshot survives even if it alone exceeds the
@@ -353,6 +374,15 @@ final class AudioClip: ObservableObject {
         channels = last.channels
         frameCount = last.frames
         sourceMap = last.map
+        // Spans come back to where they were, but keep any name you typed
+        // since, and spans saved after that edit are dropped (their positions
+        // belong to a timeline that no longer exists).
+        let currentNames = Dictionary(uniqueKeysWithValues: spans.map { ($0.id, $0.name) })
+        spans = last.spans.map { span in
+            var copy = span
+            if let name = currentNames[span.id] { copy.name = name }
+            return copy
+        }
         canUndo = !undoStack.isEmpty
         rebuildMip()
         revision += 1
@@ -369,6 +399,7 @@ final class AudioClip: ObservableObject {
         channels = channels.map { Array($0[r]) }
         frameCount = channels[0].count
         sourceMap = AudioClip.remap(sourceMap, keeping: [r])
+        shiftSpans(keeping: [r])
         applyEdgeFades()
         finishEdit()
     }
@@ -397,6 +428,7 @@ final class AudioClip: ObservableObject {
         }
         frameCount = channels[0].count
         sourceMap = AudioClip.remap(sourceMap, keeping: survivors)
+        shiftSpans(keeping: survivors)
         applyEdgeFades()
         finishEdit()
     }
@@ -501,6 +533,37 @@ final class AudioClip: ObservableObject {
         return removed
     }
 
+    /// Turn a range up or down by `dB`, with a 5 ms ramp in and out.
+    ///
+    /// The ramps matter. Jumping straight from 1x to 2x gain at the edge of the
+    /// selection is a step in the waveform, and a step is a click. Five
+    /// milliseconds is too short to hear as a fade and long enough to hide the
+    /// join.
+    func applyGain(_ range: Range<Int>, dB: Double) {
+        let r = clamp(range)
+        guard r.count > 1, abs(dB) > 0.01 else { return }
+        snapshot()
+        let target = Float(pow(10, dB / 20))
+        let ramp = min(Int(0.005 * sampleRate), r.count / 4)
+        for ch in channels.indices {
+            channels[ch].withUnsafeMutableBufferPointer { buf in
+                for (k, i) in r.enumerated() {
+                    var g = target
+                    if ramp > 0 {
+                        let fromStart = k, fromEnd = r.count - 1 - k
+                        let edge = min(fromStart, fromEnd)
+                        if edge < ramp {
+                            let t = Float(edge) / Float(ramp)
+                            g = 1 + (target - 1) * t
+                        }
+                    }
+                    buf[i] *= g
+                }
+            }
+        }
+        finishEdit()
+    }
+
     /// Silence a range without removing it, keeping the clip's total length.
     func silence(_ range: Range<Int>) {
         let r = clamp(range)
@@ -571,6 +634,25 @@ final class AudioClip: ObservableObject {
             start = end
         }
         return out
+    }
+
+    /// Where timeline sample `x` lands after an edit keeps only `survivors`:
+    /// the total length of every kept stretch that starts before it.
+    nonisolated static func position(_ x: Int, afterKeeping survivors: [Range<Int>]) -> Int {
+        survivors.reduce(0) { $0 + max(0, min(x - $1.lowerBound, $1.count)) }
+    }
+
+    /// Slide and trim the saved spans to follow a cut. A span that loses all
+    /// of its audio is dropped; one that loses part of it shrinks.
+    private func shiftSpans(keeping survivors: [Range<Int>]) {
+        spans = spans.compactMap { span in
+            let lo = AudioClip.position(span.range.lowerBound, afterKeeping: survivors)
+            let hi = AudioClip.position(span.range.upperBound, afterKeeping: survivors)
+            guard hi > lo else { return nil }
+            var moved = span
+            moved.range = lo..<hi
+            return moved
+        }
     }
 
     /// Everything in `whole` that is not covered by `ranges` (sorted, merged).
