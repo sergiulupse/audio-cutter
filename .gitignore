@@ -30,3 +30,9 @@ Exports/
 
 # macOS
 .DS_Store
+
+# Private working notes and chat records. Never published.
+.handoff/
+PROGRESS.md
+DECISIONS.md
+PROJECT.md
